@@ -10,6 +10,7 @@ import { findEditDistance } from "../utils/string-similarity";
 
 export interface IssueGraphqlResponse {
   node: {
+    id: string;
     title: string;
     number: number;
     url: string;
@@ -79,19 +80,23 @@ export async function issueDedupe(context: Context<"issues.opened" | "issues.edi
       const outputBody = updatedBody || cleanedIssueBody;
       const nextBody = updateComment ? appendPluginUpdateComment(outputBody, updateComment) : outputBody;
       const isBodyUnchanged = normalizeWhitespace(originalIssue.body ?? "") === normalizeWhitespace(nextBody);
-      const shouldClose = originalIssue.state !== "closed" || originalIssue.state_reason !== "not_planned";
+      const shouldClose = originalIssue.state !== "closed" || String(originalIssue.state_reason) !== "duplicate";
       if (isBodyUnchanged && !shouldClose) {
         logger.info("Issue body unchanged after dedupe match update", { issueNumber: originalIssue.number });
         return;
       }
-      await octokit.rest.issues.update({
-        owner: payload.repository.owner.login,
-        repo: payload.repository.name,
-        issue_number: originalIssue.number,
-        body: nextBody,
-        state: "closed",
-        state_reason: "not_planned",
-      });
+      if (!isBodyUnchanged) {
+        await octokit.rest.issues.update({
+          owner: payload.repository.owner.login,
+          repo: payload.repository.name,
+          issue_number: originalIssue.number,
+          body: nextBody,
+        });
+      }
+      if (shouldClose) {
+        const duplicateIssue = matchIssues.sort((a, b) => parseFloat(b.similarity) - parseFloat(a.similarity))[0];
+        await closeIssueAsDuplicate(context, originalIssue.node_id, duplicateIssue.node.id);
+      }
       return;
     }
     if (processedIssues.length > 0) {
@@ -117,6 +122,25 @@ export async function issueDedupe(context: Context<"issues.opened" | "issues.edi
     }
   }
   context.logger.info("No similar issues found");
+}
+
+async function closeIssueAsDuplicate(context: Context, issueId: string, duplicateIssueId: string) {
+  await context.octokit.graphql(
+    /* GraphQL */
+    `
+      mutation CloseIssueAsDuplicate($issueId: ID!, $duplicateIssueId: ID!) {
+        closeIssue(input: { issueId: $issueId, duplicateIssueId: $duplicateIssueId, stateReason: DUPLICATE }) {
+          issue {
+            id
+            number
+            state
+            stateReason
+          }
+        }
+      }
+    `,
+    { issueId, duplicateIssueId }
+  );
 }
 
 function matchRepoOrgToSimilarIssueRepoOrg(repoOrg: string, similarIssueRepoOrg: string, repoName: string, similarIssueRepoName: string): boolean {
@@ -290,6 +314,7 @@ export async function processSimilarIssues(similarIssues: IssueSimilaritySearchR
             query ($issueNodeId: ID!) {
               node(id: $issueNodeId) {
                 ... on Issue {
+                  id
                   title
                   url
                   number
